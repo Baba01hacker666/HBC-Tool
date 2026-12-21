@@ -64,8 +64,12 @@ def write_func(f, func, i, hbc, strings_cache=None):
 
 def _write_json_file(path, obj, indent=None):
     """Write an object to a JSON file with UTF-8 encoding."""
+    text = json.dumps(obj, indent=indent, ensure_ascii=False)
+    # Lone surrogates from UTF-16 string tables are valid JSON escapes, but
+    # raw UTF-8 cannot encode them. Escape them so the file stays valid UTF-8.
+    text = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=indent, ensure_ascii=False)
+        f.write(text)
 
 
 def ensure_path_removable(path):

@@ -62,7 +62,7 @@ class HBC97:
 
         raw_len = length * 2 if isUTF16 else length
         s = bytes(stringStorage[offset : offset + raw_len])
-        return s.decode("utf-16-le") if isUTF16 else s.decode("utf-8", errors="surrogateescape"), (1 if isUTF16 else 0, offset, length)
+        return s.decode("utf-16-le", errors="surrogatepass") if isUTF16 else s.decode("utf-8", errors="surrogateescape"), (1 if isUTF16 else 0, offset, length)
 
     def getStringId(self, string_value, string_id_cache=None):
         from .parser import INVALID_LENGTH
@@ -98,7 +98,7 @@ class HBC97:
             s = string_value.encode("utf-16-le", errors="surrogatepass")
             str_length = len(s) // 2
         else:
-            s = string_value.encode("utf-8")
+            s = string_value.encode("utf-8", errors="surrogateescape")
             str_length = len(s)
 
         offset = self._allocate_string_slot(len(s))
@@ -190,10 +190,18 @@ class HBC97:
 
         is_utf16 = isUTF16 or (not val.isascii() if isinstance(val, str) else False)
         if is_utf16:
-            s = val.encode("utf-16-le") if isinstance(val, str) else val
+            s = (
+                val.encode("utf-16-le", errors="surrogatepass")
+                if isinstance(val, str)
+                else val
+            )
             l = len(s) // 2
         else:
-            s = val.encode("utf-8") if isinstance(val, str) else val
+            s = (
+                val.encode("utf-8", errors="surrogateescape")
+                if isinstance(val, str)
+                else val
+            )
             l = len(s)
 
         if is_utf16 == isUTF16 and l == length:
@@ -201,7 +209,7 @@ class HBC97:
             if bytes(stringStorage[offset : offset + current_length]) == s:
                 return
 
-                old_byte_len = length * 2 if isUTF16 else length
+        old_byte_len = length * 2 if isUTF16 else length
         new_byte_len = len(s)
 
         stringTableEntry["isUTF16"] = 1 if is_utf16 else 0

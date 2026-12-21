@@ -188,30 +188,43 @@ class HBC95:
                 self._last_string_id_searched = i
                 continue
 
-        isUTF16 = 0
-        s = string_value.encode("utf-8")
-        l = len(s)
+        is_utf16 = not string_value.isascii()
+        if is_utf16:
+            s = string_value.encode("utf-16-le", errors="surrogatepass")
+            str_length = len(s) // 2
+        else:
+            s = string_value.encode("utf-8", errors="surrogateescape")
+            str_length = len(s)
 
         offset = self._allocate_string_slot(len(s))
 
         stringTableEntry = {
-            "isUTF16": isUTF16,
+            "isUTF16": 1 if is_utf16 else 0,
         }
 
         stringTableOverflowEntries = self.getObj()["stringTableOverflowEntries"]
-        if l >= INVALID_LENGTH:
+        if str_length >= INVALID_LENGTH:
             stringTableEntry["length"] = INVALID_LENGTH
             stringTableEntry["offset"] = len(stringTableOverflowEntries)
-            stringTableOverflowEntries.append({"offset": offset, "length": l})
+            stringTableOverflowEntries.append({"offset": offset, "length": str_length})
             self.getObj()["header"]["overflowStringCount"] = len(
                 stringTableOverflowEntries
             )
         else:
-            stringTableEntry["length"] = l
+            stringTableEntry["length"] = str_length
             stringTableEntry["offset"] = offset
 
         self.getObj()["stringTableEntries"].append(stringTableEntry)
         self.getObj()["header"]["stringCount"] += 1
+
+        if "stringKinds" in self.getObj():
+            stringKinds = self.getObj()["stringKinds"]
+            if stringKinds and (stringKinds[-1] & 1 == 0):
+                stringKinds[-1] += 1 << 1
+            else:
+                stringKinds.append(1 << 1)
+            if "stringKindCount" in self.getObj().get("header", {}):
+                self.getObj()["header"]["stringKindCount"] = len(stringKinds)
 
         stringStorage = self.getObj()["stringStorage"]
         memcpy(stringStorage, s, offset, len(s))
@@ -245,7 +258,7 @@ class HBC95:
             length *= 2
 
         s = bytes(stringStorage[offset : offset + length])
-        return s.decode("utf-16-le") if isUTF16 else s.decode("utf-8"), (isUTF16, offset, length)
+        return s.decode("utf-16-le", errors="surrogatepass") if isUTF16 else s.decode("utf-8", errors="surrogateescape"), (isUTF16, offset, length)
 
     def setString(self, sid, val):
         assert sid >= 0 and sid < self.getStringCount(), "Invalid string ID"
@@ -268,10 +281,18 @@ class HBC95:
 
         is_utf16 = isUTF16 or (not val.isascii() if isinstance(val, str) else False)
         if is_utf16:
-            s = val.encode("utf-16-le") if isinstance(val, str) else val
+            s = (
+                val.encode("utf-16-le", errors="surrogatepass")
+                if isinstance(val, str)
+                else val
+            )
             l = len(s) // 2
         else:
-            s = val.encode("utf-8") if isinstance(val, str) else val
+            s = (
+                val.encode("utf-8", errors="surrogateescape")
+                if isinstance(val, str)
+                else val
+            )
             l = len(s)
 
         if is_utf16 == isUTF16 and l == length:
@@ -279,7 +300,7 @@ class HBC95:
             if bytes(stringStorage[offset : offset + current_length]) == s:
                 return
 
-                old_byte_len = length * 2 if isUTF16 else length
+        old_byte_len = length * 2 if isUTF16 else length
         new_byte_len = len(s)
 
         stringTableEntry["isUTF16"] = 1 if is_utf16 else 0
