@@ -1,7 +1,9 @@
-from hbctool.util import *
+import copy
+from hbctool.util import *  # noqa: F403
 import hbctool.compat_json as json
 import pathlib
-import copy
+
+from hbctool.util import *  # noqa: F403
 
 basepath = pathlib.Path(__file__).parent.absolute()
 
@@ -133,6 +135,24 @@ def parse(f):
     obj["objValueBuffer"] = objValueBuffer
     align(f)
 
+
+    # BigIntTable
+    bigIntTable = []
+    for _ in range(header.get("bigIntCount", 0)):
+        bigIntEntry = {}
+        bigIntEntry["offset"] = readuint(f, bits=32)
+        bigIntEntry["length"] = readuint(f, bits=32)
+        bigIntTable.append(bigIntEntry)
+
+    obj["bigIntTable"] = bigIntTable
+    align(f)
+
+    # BigIntStorage
+    bigIntStorage = read(f, ["uint", 8, header.get("bigIntStorageSize", 0)])
+
+    obj["bigIntStorage"] = bigIntStorage
+    align(f)
+
     # Segment 11: RegExpTable
     regExpTable = []
     for _ in range(header["regExpCount"]):
@@ -245,6 +265,22 @@ def export(obj, f):
     # Segment 10: ObjValueBuffer
     objValueBuffer = obj["objValueBuffer"]
     write(f, objValueBuffer, [objValueBufferS[0], objValueBufferS[1], header["objValueBufferSize"]])
+
+    align(f)
+
+
+    # BigIntTable
+    bigIntTable = obj.get("bigIntTable", [])
+    for i in range(header.get("bigIntCount", 0)):
+        bigIntEntry = bigIntTable[i]
+        writeuint(f, bigIntEntry["offset"], bits=32)
+        writeuint(f, bigIntEntry["length"], bits=32)
+
+    align(f)
+
+    # BigIntStorage
+    bigIntStorage = obj.get("bigIntStorage", [])
+    write(f, bigIntStorage, ["uint", 8, header.get("bigIntStorageSize", 0)])
 
     align(f)
 
