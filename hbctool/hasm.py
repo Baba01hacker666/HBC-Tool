@@ -378,8 +378,6 @@ def load(path):
             hbc.setString(sid, sval)
         string_id_cache.setdefault(sval, sid)
 
-    offset_shift = 0
-    functions_changed = False
     next_fid = 0
     pending = {}
     with open(os.path.join(path, "instruction.hasm"), "r", encoding="utf-8") as f:
@@ -391,20 +389,14 @@ def load(path):
                     next_fid += 1
                     continue
 
-                delta = hbc.setFunction(
+                hbc.setFunction(
                     next_fid,
                     func,
-                    offset_shift=offset_shift,
                     string_id_cache=string_id_cache,
                 )
-                functions_changed = True
-                offset_shift += delta
                 next_fid += 1
 
     if next_fid != hbc.getFunctionCount():
         raise HASMError("Malformed HASM: missing function blocks.")
-
-    if functions_changed:
-        hbc._rebuild_function_offsets()
 
     return hbc

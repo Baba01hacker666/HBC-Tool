@@ -180,3 +180,137 @@ def test_hasm_json_write_preserves_lone_surrogates(tmp_path):
     with open(path, "r", encoding="utf-8") as f:
         import json as std_json
         assert std_json.load(f) == data
+
+
+# ---------------------------------------------------------------------------
+# Additional regression tests for the audit fixes
+# ---------------------------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+FIXTURE_BUNDLE = Path("Testfiles/index.android.bundle")
+
+
+def _minimal_hbc_obj():
+    return {
+        "header": {
+            "functionCount": 0,
+            "stringCount": 0,
+            "overflowStringCount": 0,
+            "stringStorageSize": 0,
+            "stringKindCount": 0,
+            "identifierCount": 0,
+        },
+        "stringKinds": [],
+        "stringTableEntries": [],
+        "stringTableOverflowEntries": [],
+        "identifierHashes": [],
+        "stringStorage": [],
+        "functionHeaders": [],
+        "instOffset": 0,
+    }
+
+
+def test_string_kinds_use_hermes_bit_layout():
+    from hbctool import hbc
+
+    for version in (59, 96, 100):
+        inst = hbc.HBC[version]()
+        inst.setObj(_minimal_hbc_obj())
+        inst.getStringId("a")
+        inst.getStringId("b")
+        inst.getStringId("unicodé")
+        obj = inst.getObj()
+        count_bits = 30 if version < 71 else 31
+        low_mask = (1 << count_bits) - 1
+        kinds = obj["stringKinds"]
+        assert sum(entry & low_mask for entry in kinds) == inst.getStringCount()
+        assert all((entry >> count_bits) == 0 for entry in kinds)
+        assert obj["header"]["stringKindCount"] == len(kinds)
+
+
+def test_bigint_segments_roundtrip():
+    import io
+    from hbctool import hbc
+
+    original = FIXTURE_BUNDLE.read_bytes()
+    bundle = hbc.load(io.BytesIO(original))
+    obj = bundle.getObj()
+    obj["header"]["bigIntCount"] = 2
+    obj["header"]["bigIntStorageSize"] = 4
+    obj["bigIntTable"] = [
+        {"offset": 0, "length": 2},
+        {"offset": 2, "length": 2},
+    ]
+    obj["bigIntStorage"] = [0x12, 0x34, 0x56, 0x78]
+
+    out = io.BytesIO()
+    hbc.dump(bundle, out)
+    rebuilt = hbc.load(io.BytesIO(out.getvalue()))
+    assert rebuilt.getObj()["bigIntTable"] == obj["bigIntTable"]
+    assert rebuilt.getObj()["bigIntStorage"] == obj["bigIntStorage"]
+
+
+def test_large_function_header_edit_roundtrip():
+    import io
+    from hbctool import hbc
+
+    original = FIXTURE_BUNDLE.read_bytes()
+    bundle = hbc.load(io.BytesIO(original))
+    f0 = bundle.getFunction(0, disasm=False)
+    new_func = (f0[0], 7, f0[2], f0[3], bytes(f0[4]), None)
+    bundle.setFunction(0, new_func, disasm=False)
+
+    out = io.BytesIO()
+    hbc.dump(bundle, out)
+    rebuilt = hbc.load(io.BytesIO(out.getvalue()))
+    assert rebuilt.getFunction(0, disasm=False)[1] == 7
+
+
+def test_string_growth_preserves_large_function_header_and_debug_offset():
+    import io
+    from hbctool import hbc
+
+    original = FIXTURE_BUNDLE.read_bytes()
+    bundle = hbc.load(io.BytesIO(original))
+    s0, _ = bundle.getString(0)
+    bundle.setString(0, s0 + "X" * 100)
+
+    out = io.BytesIO()
+    hbc.dump(bundle, out)
+    data = out.getvalue()
+    rebuilt = hbc.load(io.BytesIO(data))
+
+    expected_offset = bundle.getObj()["functionHeaders"][0]["offset"]
+    rebuilt_header = rebuilt.getObj()["functionHeaders"][0]
+    assert rebuilt_header["offset"] == expected_offset
+    assert rebuilt_header["bytecodeSizeInBytes"] == 113435
+    assert rebuilt.getHeader()["debugInfoOffset"] == bundle.getHeader()["debugInfoOffset"]
+    assert rebuilt.getHeader()["fileLength"] == len(data)
+
+
+def test_function_resize_preserves_other_functions_and_tail():
+    import io
+    from hbctool import hbc
+
+    original = FIXTURE_BUNDLE.read_bytes()
+    bundle = hbc.load(io.BytesIO(original))
+    old_debug_offset = bundle.getHeader()["debugInfoOffset"]
+    before_f1 = bytes(bundle.getFunction(1, disasm=False)[4])
+    f0 = bundle.getFunction(0, disasm=False)
+    new_func = (f0[0], f0[1], f0[2], f0[3], bytes(f0[4][:-2]), None)
+
+    delta = bundle.setFunction(0, new_func, disasm=False)
+    assert delta == -2
+    assert bytes(bundle.getFunction(1, disasm=False)[4]) == before_f1
+
+    out = io.BytesIO()
+    hbc.dump(bundle, out)
+    data = out.getvalue()
+    rebuilt = hbc.load(io.BytesIO(data))
+
+    assert len(data) == len(original) - 2
+    assert bytes(rebuilt.getFunction(1, disasm=False)[4]) == before_f1
+    assert rebuilt.getHeader()["debugInfoOffset"] == old_debug_offset - 2
+    assert rebuilt.getHeader()["fileLength"] == len(data)
+    assert rebuilt.getFunction(0, disasm=False)[4] == list(f0[4][:-2])

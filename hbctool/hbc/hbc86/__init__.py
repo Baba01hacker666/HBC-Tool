@@ -2,7 +2,7 @@ from struct import unpack
 
 from hbctool.util import *  # noqa: F403
 
-from .parser import INVALID_LENGTH, export, parse
+from .parser import INVALID_LENGTH, export, functionHeaderS, parse
 from .translator import assemble, disassemble
 
 NullTag = 0
@@ -26,6 +26,8 @@ class HBC86:
             self.obj = None
 
     def export(self, f):
+        if getattr(self, "_large_headers_dirty", False):
+            self._write_large_headers()
         export(self.getObj(), f)
 
     def getObj(self):
@@ -85,7 +87,8 @@ class HBC86:
 
         functionHeader["paramCount"] = paramCount
         functionHeader["frameSize"] = registerCount
-        functionHeader["environmentSize"] = symbolCount
+        if "environmentSize" in functionHeader:
+            functionHeader["environmentSize"] = symbolCount
 
         functionHeader["functionName"] = self.getStringId(
             functionName, string_id_cache=string_id_cache
@@ -109,28 +112,81 @@ class HBC86:
             if len(bc) < bytecodeSizeInBytes:
                 del self.getObj()["inst"][start + len(bc) : start + bytecodeSizeInBytes]
 
-        functionHeader["bytecodeSizeInBytes"] = len(bc)
-        return len(bc) - bytecodeSizeInBytes
+        new_size = len(bc)
+        delta = new_size - bytecodeSizeInBytes
+        functionHeader["bytecodeSizeInBytes"] = new_size
+
+        if delta != 0:
+            old_end = offset + bytecodeSizeInBytes
+            for other in self.getObj()["functionHeaders"]:
+                if other is functionHeader:
+                    continue
+                if other["offset"] >= old_end:
+                    other["offset"] += delta
+                if "small" in other:
+                    location = self._large_header_location(other)
+                    if location >= old_end:
+                        self._set_large_header_location(other, location + delta)
+                        if "infoOffset" in other:
+                            other["infoOffset"] = location + delta
+            if "small" in functionHeader:
+                location = self._large_header_location(functionHeader)
+                if location >= old_end:
+                    self._set_large_header_location(functionHeader, location + delta)
+                    if "infoOffset" in functionHeader:
+                        functionHeader["infoOffset"] = location + delta
+            debug_offset = self.getObj()["header"].get("debugInfoOffset")
+            if debug_offset is not None and debug_offset >= old_end:
+                self.getObj()["header"]["debugInfoOffset"] = debug_offset + delta
+
+        self._large_headers_dirty = True
+        return delta
+
+    def _large_header_location(self, functionHeader):
+        small = functionHeader.get("small")
+        if small is None:
+            return None
+        if "infoOffset" in small:
+            return (small["infoOffset"] << 16) | small["offset"]
+        return (small["functionName"] << 24) | small["offset"]
+
+    def _set_large_header_location(self, functionHeader, location):
+        small = functionHeader["small"]
+        if "infoOffset" in small:
+            small["offset"] = location & 0xFFFF
+            small["infoOffset"] = location >> 16
+        else:
+            small["offset"] = location & 0xFFFFFF
+            small["functionName"] = location >> 24
+
+    def _write_large_headers(self):
+        obj = self.getObj()
+        if "inst" not in obj or "functionHeaders" not in obj:
+            return
+        inst = obj["inst"]
+        inst_offset = obj["instOffset"]
+        from io import BytesIO
+
+        for function_header in obj["functionHeaders"]:
+            location = self._large_header_location(function_header)
+            if location is None:
+                continue
+            if "infoOffset" in function_header and "infoOffset" in functionHeaderS:
+                function_header["infoOffset"] = location
+            buffer = BytesIO()
+            writer = BitWriter(buffer)
+            for key, spec in functionHeaderS.items():
+                write(writer, function_header[key], spec)
+            writer.flush()
+            data = list(buffer.getvalue())
+            start = location - inst_offset
+            if start < 0 or start + len(data) > len(inst):
+                raise ValueError("Large function header is out of range.")
+            inst[start : start + len(data)] = data
+        self._large_headers_dirty = False
 
     def _rebuild_function_offsets(self):
-        function_headers = self.getObj()["functionHeaders"]
-        chunks = []
-        for function_header in function_headers:
-            offset = function_header["offset"]
-            bytecode_size = function_header["bytecodeSizeInBytes"]
-            start = offset - self.getObj()["instOffset"]
-            end = start + bytecode_size
-            chunks.append(self.getObj()["inst"][start:end])
-
-        new_inst = []
-        current_offset = self.getObj()["instOffset"]
-        for function_header, chunk in zip(function_headers, chunks):
-            function_header["offset"] = current_offset
-            function_header["bytecodeSizeInBytes"] = len(chunk)
-            new_inst.extend(chunk)
-            current_offset += len(chunk)
-
-        self.getObj()["inst"] = new_inst
+        self._write_large_headers()
 
     def _shift_function_offsets(self, delta):
         if delta == 0:
@@ -138,6 +194,13 @@ class HBC86:
 
         for function_header in self.getObj()["functionHeaders"]:
             function_header["offset"] += delta
+            if "small" in function_header:
+                location = self._large_header_location(function_header)
+                self._set_large_header_location(function_header, location + delta)
+                if "infoOffset" in function_header:
+                    function_header["infoOffset"] = location + delta
+
+        self._large_headers_dirty = True
 
     def _allocate_string_slot(self, byte_length):
         header = self.getObj()["header"]
@@ -153,8 +216,12 @@ class HBC86:
 
         header["stringStorageSize"] = len(string_storage)
         if delta:
+            old_inst_offset = self.getObj()["instOffset"]
             self.getObj()["instOffset"] += delta
             self._shift_function_offsets(delta)
+            debug_offset = header.get("debugInfoOffset")
+            if debug_offset is not None and debug_offset >= old_inst_offset:
+                header["debugInfoOffset"] = debug_offset + delta
 
         return offset
 
@@ -218,10 +285,16 @@ class HBC86:
 
         if "stringKinds" in self.getObj():
             stringKinds = self.getObj()["stringKinds"]
-            if stringKinds and (stringKinds[-1] & 1 == 0):
-                stringKinds[-1] += 1 << 1
+            count_bits = 30 if self.getVersion() < 71 else 31
+            max_count = (1 << count_bits) - 1
+            if (
+                stringKinds
+                and (stringKinds[-1] >> count_bits) == 0
+                and (stringKinds[-1] & max_count) < max_count
+            ):
+                stringKinds[-1] += 1
             else:
-                stringKinds.append(1 << 1)
+                stringKinds.append(1)
             if "stringKindCount" in self.getObj().get("header", {}):
                 self.getObj()["header"]["stringKindCount"] = len(stringKinds)
 
